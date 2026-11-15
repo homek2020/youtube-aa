@@ -11,6 +11,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.YouTubeAA">
 
+        <!-- Android Auto reads this at application level, not inside the service -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
         <!-- Phone UI: login screen -->
         <activity
             android:name=".MainActivity"
@@ -29,10 +34,6 @@
             <intent-filter>
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
-            <!-- Declares this app supports Android Auto -->
-            <meta-data
-                android:name="com.google.android.gms.car.application"
-                android:resource="@xml/automotive_app_desc" />
         </service>
 
         <!-- Needed for media button events (headunit hardware buttons) -->
