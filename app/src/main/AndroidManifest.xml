@@ -8,6 +8,8 @@
     <application
         android:allowBackup="true"
         android:label="YouTube AA"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.YouTubeAA">
 
