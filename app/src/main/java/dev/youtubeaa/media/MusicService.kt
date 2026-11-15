@@ -12,9 +12,12 @@ import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.support.v4.media.session.PlaybackStateCompat.*
 import androidx.media.MediaBrowserServiceCompat
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import dev.youtubeaa.DebugLog
 import dev.youtubeaa.MainActivity
+import dev.youtubeaa.api.FeedPage
 import dev.youtubeaa.api.InnertubeClient
 import dev.youtubeaa.api.StreamExtractor
 import dev.youtubeaa.api.VideoItem
@@ -27,7 +30,10 @@ class MusicService : MediaBrowserServiceCompat() {
     private lateinit var player: ExoPlayer
     private lateinit var authManager: AuthManager
     private lateinit var innertube: InnertubeClient
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private val crashGuard = CoroutineExceptionHandler { _, e -> DebugLog.e("Unhandled in service", e) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + crashGuard)
+    private var playJob: Job? = null
 
     // Per-section video lists for browsing + skip queue
     private val feedCache = mutableMapOf<String, MutableList<VideoItem>>()
@@ -36,7 +42,6 @@ class MusicService : MediaBrowserServiceCompat() {
     // Flat lookup for metadata when playback starts
     private val videoCache = mutableMapOf<String, VideoItem>()
 
-    // Active playback queue
     private var queue: List<VideoItem> = emptyList()
     private var currentIndex: Int = -1
 
@@ -44,11 +49,15 @@ class MusicService : MediaBrowserServiceCompat() {
         const val ROOT_ID = "ROOT"
         const val HOME_ID = "HOME"
         const val SUBS_ID = "SUBSCRIPTIONS"
+        const val SEARCH_PREFIX = "search:"
         const val LOAD_MORE_PREFIX = "loadmore:"
+        const val ACTION_REFRESH = "dev.youtubeaa.REFRESH"
+        const val EXTRA_PARENT_ID = "parentId"
     }
 
     override fun onCreate() {
         super.onCreate()
+        DebugLog.d("MusicService created")
 
         authManager = AuthManager(applicationContext)
         innertube = InnertubeClient { authManager.getValidAccessToken() }
@@ -66,11 +75,13 @@ class MusicService : MediaBrowserServiceCompat() {
         sessionToken = session.sessionToken
 
         player = ExoPlayer.Builder(this).build().apply { addListener(playerListener) }
+        setState(STATE_NONE)
     }
 
     // ---- Browse tree ----
 
     override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): BrowserRoot {
+        DebugLog.d("onGetRoot from $clientPackageName")
         val extras = Bundle().apply {
             putBoolean("android.media.browse.SEARCH_SUPPORTED", true)
         }
@@ -85,23 +96,13 @@ class MusicService : MediaBrowserServiceCompat() {
 
         result.detach()
         scope.launch {
-            // Return cached data immediately if available
             if (feedCache.containsKey(parentId)) {
                 result.sendResult(buildPageItems(parentId))
                 return@launch
             }
 
-            // First load
-            val page = when (parentId) {
-                HOME_ID -> innertube.getHomeFeed()
-                SUBS_ID -> innertube.getSubscriptionsFeed()
-                else -> { result.sendResult(emptyList()); return@launch }
-            }
-
-            feedCache[parentId] = page.items.toMutableList()
-            continuations[parentId] = page.continuation
-            page.items.forEach { videoCache["video:${it.videoId}"] = it }
-
+            val page = loadPage(parentId, null)
+            if (page != null) storePage(parentId, page, append = false)
             result.sendResult(buildPageItems(parentId))
         }
     }
@@ -109,17 +110,40 @@ class MusicService : MediaBrowserServiceCompat() {
     override fun onSearch(query: String, extras: Bundle?, result: Result<List<MediaItem>>) {
         result.detach()
         scope.launch {
-            val page = innertube.search(query)
-            page.items.forEach { videoCache["video:${it.videoId}"] = it }
-            // Store under a search key so "Load more" works for search too
-            val key = "search:$query"
-            feedCache[key] = page.items.toMutableList()
-            continuations[key] = page.continuation
+            val key = "$SEARCH_PREFIX$query"
+            val page = loadPage(key, null)
+            if (page != null) storePage(key, page, append = false)
             result.sendResult(buildPageItems(key))
         }
     }
 
-    /** Builds MediaItem list for a section, appending "Load more" when continuation exists. */
+    /** Fetches a page for a section; returns null (and logs) on failure. */
+    private suspend fun loadPage(parentId: String, continuation: String?): FeedPage? = try {
+        DebugLog.d("Loading $parentId" + if (continuation != null) " (next page)" else "")
+        when {
+            parentId == HOME_ID -> innertube.getHomeFeed(continuation)
+            parentId == SUBS_ID -> innertube.getSubscriptionsFeed(continuation)
+            parentId.startsWith(SEARCH_PREFIX) ->
+                innertube.search(parentId.removePrefix(SEARCH_PREFIX), continuation)
+            else -> null
+        }?.also { DebugLog.d("$parentId: +${it.items.size} videos, more=${it.continuation != null}") }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        DebugLog.e("Loading $parentId failed", e)
+        null
+    }
+
+    private fun storePage(parentId: String, page: FeedPage, append: Boolean) {
+        // Empty first pages aren't cached so the next open retries
+        if (!append && page.items.isEmpty()) return
+        val list = feedCache.getOrPut(parentId) { mutableListOf() }
+        if (!append) list.clear()
+        list.addAll(page.items)
+        continuations[parentId] = page.continuation
+        page.items.forEach { videoCache["video:${it.videoId}"] = it }
+    }
+
     private fun buildPageItems(parentId: String): List<MediaItem> {
         val videos = feedCache[parentId] ?: return emptyList()
         val items = videos.map { v ->
@@ -167,22 +191,12 @@ class MusicService : MediaBrowserServiceCompat() {
         override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
             mediaId ?: return
 
-            // "Load more" tapped — fetch next page and refresh the list
             if (mediaId.startsWith(LOAD_MORE_PREFIX)) {
                 val parentId = mediaId.removePrefix(LOAD_MORE_PREFIX)
                 val token = continuations[parentId] ?: return
                 scope.launch {
-                    val page = when {
-                        parentId == HOME_ID -> innertube.getHomeFeed(token)
-                        parentId == SUBS_ID -> innertube.getSubscriptionsFeed(token)
-                        parentId.startsWith("search:") -> innertube.search(
-                            parentId.removePrefix("search:"), token
-                        )
-                        else -> return@launch
-                    }
-                    feedCache[parentId]?.addAll(page.items)
-                    continuations[parentId] = page.continuation
-                    page.items.forEach { videoCache["video:${it.videoId}"] = it }
+                    val page = loadPage(parentId, token) ?: return@launch
+                    storePage(parentId, page, append = true)
                     notifyChildrenChanged(parentId)
                 }
                 return
@@ -190,30 +204,24 @@ class MusicService : MediaBrowserServiceCompat() {
 
             if (!mediaId.startsWith("video:")) return
             val videoId = mediaId.removePrefix("video:")
-            val video = videoCache[mediaId]
 
-            // Set queue to the section that contains this video
-            val sectionKey = feedCache.entries
-                .firstOrNull { (_, list) -> list.any { it.videoId == videoId } }
-                ?.key
-            val sectionVideos = sectionKey?.let { feedCache[it] } ?: emptyList()
-
-            if (sectionVideos.isNotEmpty()) {
-                queue = sectionVideos
-                currentIndex = sectionVideos.indexOfFirst { it.videoId == videoId }
+            val section = feedCache.values.firstOrNull { list -> list.any { it.videoId == videoId } }
+            if (section != null) {
+                queue = section.toList()
+                currentIndex = queue.indexOfFirst { it.videoId == videoId }
                 updateSessionQueue()
             }
 
-            video?.let { pushMetadata(it) }
-            setState(STATE_BUFFERING)
+            playVideo(videoId)
+        }
 
-            scope.launch {
-                val url = StreamExtractor.getBestAudioUrl(videoId)
-                if (url == null) { setState(STATE_ERROR); return@launch }
-                player.setMediaItem(androidx.media3.common.MediaItem.fromUri(url))
-                player.prepare()
-                player.play()
-            }
+        override fun onCustomAction(action: String?, extras: Bundle?) {
+            if (action != ACTION_REFRESH) return
+            val parentId = extras?.getString(EXTRA_PARENT_ID) ?: return
+            DebugLog.d("Refresh $parentId")
+            feedCache.remove(parentId)
+            continuations.remove(parentId)
+            notifyChildrenChanged(parentId)
         }
 
         override fun onPlay()            = player.play()
@@ -238,12 +246,23 @@ class MusicService : MediaBrowserServiceCompat() {
 
     private fun playIndex(index: Int) {
         currentIndex = index
-        val video = queue[index]
-        pushMetadata(video)
+        playVideo(queue[index].videoId)
+    }
+
+    private fun playVideo(videoId: String) {
+        videoCache["video:$videoId"]?.let { pushMetadata(it) }
+        player.stop()
         setState(STATE_BUFFERING)
-        scope.launch {
-            val url = StreamExtractor.getBestAudioUrl(video.videoId)
-            if (url == null) { setState(STATE_ERROR); return@launch }
+
+        playJob?.cancel()
+        playJob = scope.launch {
+            DebugLog.d("Resolving stream for $videoId")
+            val url = StreamExtractor.getBestAudioUrl(videoId)
+            if (url == null) {
+                setState(STATE_ERROR, "Не удалось получить аудиопоток")
+                return@launch
+            }
+            DebugLog.d("Stream resolved, starting playback")
             player.setMediaItem(androidx.media3.common.MediaItem.fromUri(url))
             player.prepare()
             player.play()
@@ -277,25 +296,34 @@ class MusicService : MediaBrowserServiceCompat() {
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            setState(if (isPlaying) STATE_PLAYING else STATE_PAUSED)
+            if (isPlaying) setState(STATE_PLAYING)
+            else if (player.playbackState == Player.STATE_READY) setState(STATE_PAUSED)
         }
+
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_ENDED) setState(STATE_STOPPED)
         }
+
+        override fun onPlayerError(error: PlaybackException) {
+            DebugLog.e("Player error ${error.errorCodeName}", error)
+            setState(STATE_ERROR, "Ошибка плеера: ${error.errorCodeName}")
+        }
     }
 
-    private fun setState(state: Int) {
-        session.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setState(state, player.currentPosition, 1f)
-                .setActions(
-                    ACTION_PLAY or ACTION_PAUSE or ACTION_PLAY_FROM_MEDIA_ID or
-                    ACTION_PLAY_FROM_SEARCH or ACTION_SKIP_TO_NEXT or
-                    ACTION_SKIP_TO_PREVIOUS or ACTION_SEEK_TO or
-                    ACTION_SET_SHUFFLE_MODE
-                )
-                .build()
-        )
+    private fun setState(state: Int, error: String? = null) {
+        val builder = PlaybackStateCompat.Builder()
+            .setState(state, player.currentPosition, 1f)
+            .setActions(
+                ACTION_PLAY or ACTION_PAUSE or ACTION_PLAY_FROM_MEDIA_ID or
+                ACTION_PLAY_FROM_SEARCH or ACTION_SKIP_TO_NEXT or
+                ACTION_SKIP_TO_PREVIOUS or ACTION_SEEK_TO or
+                ACTION_SET_SHUFFLE_MODE
+            )
+        if (error != null) {
+            DebugLog.e(error)
+            builder.setErrorMessage(ERROR_CODE_APP_ERROR, error)
+        }
+        session.setPlaybackState(builder.build())
     }
 
     override fun onDestroy() {

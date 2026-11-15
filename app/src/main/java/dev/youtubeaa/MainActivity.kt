@@ -3,6 +3,7 @@ package dev.youtubeaa
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -13,29 +14,44 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.youtubeaa.auth.AuthManager
+import dev.youtubeaa.debug.BrowserConnection
+import dev.youtubeaa.debug.DebugScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var authManager: AuthManager
+    private lateinit var connection: BrowserConnection
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         authManager = AuthManager(applicationContext)
+        connection = BrowserConnection(this)
 
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    AuthScreen(authManager)
+                    AuthScreen(authManager, connection)
                 }
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        connection.connect()
+    }
+
+    // Stay bound while the activity lives so audio keeps playing when it's in the background
+    override fun onDestroy() {
+        connection.disconnect()
+        super.onDestroy()
+    }
 }
 
 @Composable
-fun AuthScreen(authManager: AuthManager) {
+fun AuthScreen(authManager: AuthManager, connection: BrowserConnection) {
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf<AuthState>(AuthState.Checking) }
 
@@ -43,7 +59,14 @@ fun AuthScreen(authManager: AuthManager) {
         state = if (authManager.isLoggedIn()) AuthState.LoggedIn else AuthState.LoggedOut
     }
 
-    Column(
+    if (state == AuthState.LoggedIn) {
+        DebugScreen(connection, onLogout = {
+            scope.launch {
+                authManager.logout()
+                state = AuthState.LoggedOut
+            }
+        })
+    } else Column(
         modifier = Modifier.fillMaxSize().padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -51,22 +74,7 @@ fun AuthScreen(authManager: AuthManager) {
         when (val s = state) {
             AuthState.Checking -> CircularProgressIndicator()
 
-            AuthState.LoggedIn -> {
-                Text("Аккаунт подключён", style = MaterialTheme.typography.headlineSmall)
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    "Откройте Android Auto — приложение появится в разделе медиа.",
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(Modifier.height(24.dp))
-                OutlinedButton(onClick = {
-                    scope.launch {
-                        authManager.logout()
-                        state = AuthState.LoggedOut
-                    }
-                }) { Text("Выйти из аккаунта") }
-            }
+            AuthState.LoggedIn -> Unit
 
             AuthState.LoggedOut -> {
                 Text("YouTube для Android Auto", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)

@@ -3,6 +3,7 @@ package dev.youtubeaa.api
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import dev.youtubeaa.DebugLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,16 +35,21 @@ class InnertubeClient(
 
     private val API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
     private val BASE = "https://www.youtube.com/youtubei/v1"
+    private val CLIENT_VERSION = "7.20250120.19.00"
 
     // ---- Public API ----
 
     suspend fun getHomeFeed(continuation: String? = null): FeedPage =
-        if (continuation == null) parseAnyBrowse(post("browse", browseBody("FEwhat_to_watch")))
-        else parseContinuation(post("browse", continuationBody(continuation)))
+        browse("FEwhat_to_watch", continuation)
 
     suspend fun getSubscriptionsFeed(continuation: String? = null): FeedPage =
-        if (continuation == null) parseAnyBrowse(post("browse", browseBody("FEsubscriptions")))
-        else parseContinuation(post("browse", continuationBody(continuation)))
+        browse("FEsubscriptions", continuation)
+
+    private suspend fun browse(browseId: String, continuation: String?): FeedPage {
+        val root = post("browse", if (continuation == null) browseBody(browseId) else continuationBody(continuation))
+        val page = if (continuation == null) parseAnyBrowse(root) else parseContinuation(root)
+        return page.also { logIfEmpty("browse $browseId", it, root) }
+    }
 
     suspend fun search(query: String, continuation: String? = null): FeedPage {
         val body = if (continuation == null) {
@@ -52,7 +58,13 @@ class InnertubeClient(
             continuationBody(continuation)
         }
         val root = post("search", body)
-        return if (continuation == null) parseSearchResults(root) else parseContinuation(root)
+        val page = if (continuation == null) parseSearchResults(root) else parseContinuation(root)
+        return page.also { logIfEmpty("search", it, root) }
+    }
+
+    private fun logIfEmpty(what: String, page: FeedPage, root: JsonObject) {
+        if (page.items.isNotEmpty()) return
+        DebugLog.d("$what: 0 videos parsed. Response head: ${root.toString().take(3000)}")
     }
 
     // ---- Request builders ----
@@ -61,7 +73,7 @@ class InnertubeClient(
         add("context", JsonObject().apply {
             add("client", JsonObject().apply {
                 addProperty("clientName", "TVHTML5")
-                addProperty("clientVersion", "7.20230405.08.01")
+                addProperty("clientVersion", CLIENT_VERSION)
                 addProperty("platform", "TV")
                 addProperty("osName", "Other")
                 addProperty("hl", "ru")
@@ -79,17 +91,22 @@ class InnertubeClient(
     private suspend fun post(endpoint: String, body: JsonObject): JsonObject =
         withContext(Dispatchers.IO) {
             val token = getToken()
+            if (token == null) DebugLog.d("$endpoint: no access token, request is anonymous")
             val req = Request.Builder()
-                .url("$BASE/$endpoint?key=$API_KEY")
+                .url("$BASE/$endpoint?key=$API_KEY&prettyPrint=false")
                 .post(body.toString().toRequestBody(JSON_MEDIA))
                 .header("User-Agent", "Mozilla/5.0 (SMART-TV; Linux) AppleWebKit/537.36")
                 .header("X-YouTube-Client-Name", "7")
-                .header("X-YouTube-Client-Version", "7.20230405.08.01")
+                .header("X-YouTube-Client-Version", CLIENT_VERSION)
                 .apply { if (token != null) header("Authorization", "Bearer $token") }
                 .build()
 
-            val resp = http.newCall(req).execute()
-            gson.fromJson(resp.body?.string() ?: "{}", JsonObject::class.java)
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                DebugLog.d("$endpoint → HTTP ${resp.code}, ${text.length} bytes")
+                if (!resp.isSuccessful) DebugLog.e("$endpoint failed: ${text.take(500)}")
+                gson.fromJson(text.ifEmpty { "{}" }, JsonObject::class.java)
+            }
         }
 
     // ---- First-page parsers ----
@@ -179,8 +196,12 @@ class InnertubeClient(
     private fun collectFromSectionList(sections: JsonArray, out: MutableList<VideoItem>) {
         sections.forEach { section ->
             val s = section.asJsonObject
-            s.obj("shelfRenderer")?.obj("content")
-                ?.obj("horizontalListRenderer")?.arr("items")
+            val shelfContent = s.obj("shelfRenderer")?.obj("content")
+            (shelfContent?.obj("horizontalListRenderer")?.arr("items")
+                ?: shelfContent?.obj("gridRenderer")?.arr("items")
+                ?: shelfContent?.obj("verticalListRenderer")?.arr("items"))
+                ?.forEach { item -> parseVideoRenderer(item.asJsonObject)?.let { out.add(it) } }
+            s.obj("gridRenderer")?.arr("items")
                 ?.forEach { item -> parseVideoRenderer(item.asJsonObject)?.let { out.add(it) } }
             s.obj("itemSectionRenderer")?.arr("contents")
                 ?.forEach { item -> parseVideoRenderer(item.asJsonObject)?.let { out.add(it) } }
@@ -194,6 +215,8 @@ class InnertubeClient(
             ?.str("continuation")
 
     private fun parseVideoRenderer(obj: JsonObject): VideoItem? {
+        obj.obj("tileRenderer")?.let { return parseTileRenderer(it) }
+
         val r = obj.obj("compactVideoRenderer")
             ?: obj.obj("videoRenderer")
             ?: obj.obj("gridVideoRenderer")
@@ -212,6 +235,44 @@ class InnertubeClient(
 
         return VideoItem(videoId, title, channel, thumbnail, duration, views)
     }
+
+    // TV clients render videos as tiles
+    private fun parseTileRenderer(t: JsonObject): VideoItem? {
+        val type = t.str("contentType")
+        if (type != null && !type.contains("VIDEO")) return null
+
+        val videoId = t.obj("onSelectCommand")?.obj("watchEndpoint")?.str("videoId")
+            ?: t.str("contentId") ?: return null
+
+        val header = t.obj("header")?.obj("tileHeaderRenderer")
+        val meta = t.obj("metadata")?.obj("tileMetadataRenderer")
+
+        val title = meta?.obj("title")?.text() ?: return null
+        val lineTexts = meta?.arr("lines")?.mapNotNull { line ->
+            line.asJsonObject.obj("lineRenderer")?.arr("items")
+                ?.mapNotNull { it.asJsonObject.obj("lineItemRenderer")?.obj("text")?.text() }
+                ?.filter { it.isNotBlank() && it != "•" }
+                ?.joinToString(" · ")
+        }.orEmpty()
+
+        val thumbnail = header?.obj("thumbnail")?.arr("thumbnails")
+            ?.lastOrNull()?.asJsonObject?.str("url") ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val duration = header?.arr("thumbnailOverlays")?.firstNotNullOfOrNull {
+            it.asJsonObject.obj("thumbnailOverlayTimeStatusRenderer")?.obj("text")?.text()
+        } ?: ""
+
+        return VideoItem(
+            videoId = videoId,
+            title = title,
+            channel = lineTexts.getOrNull(0) ?: "",
+            thumbnailUrl = thumbnail,
+            duration = duration,
+            views = lineTexts.getOrNull(1) ?: ""
+        )
+    }
+
+    private fun JsonObject.text(): String? =
+        str("simpleText") ?: arr("runs")?.joinToString("") { it.asJsonObject.str("text").orEmpty() }
 
     private fun JsonObject.obj(key: String) = runCatching { getAsJsonObject(key) }.getOrNull()
     private fun JsonObject.arr(key: String) = runCatching { getAsJsonArray(key) }.getOrNull()

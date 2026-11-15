@@ -1,5 +1,6 @@
 package dev.youtubeaa.api
 
+import dev.youtubeaa.DebugLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -28,8 +29,10 @@ object StreamExtractor {
         runCatching {
             val extractor = ServiceList.YouTube.getStreamExtractor("https://www.youtube.com/watch?v=$videoId")
             extractor.fetchPage()
-            extractor.audioStreams.maxByOrNull { it.averageBitrate }?.content
-        }.getOrNull()
+            val streams = extractor.audioStreams
+            DebugLog.d("NewPipe: ${streams.size} audio streams for $videoId")
+            streams.maxByOrNull { it.averageBitrate }?.content
+        }.onFailure { DebugLog.e("NewPipe failed for $videoId", it) }.getOrNull()
     }
 
     private object OkHttpDownloader : Downloader() {
