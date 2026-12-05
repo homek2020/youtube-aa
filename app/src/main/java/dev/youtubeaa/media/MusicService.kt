@@ -74,7 +74,17 @@ class MusicService : MediaBrowserServiceCompat() {
         }
         sessionToken = session.sessionToken
 
-        player = ExoPlayer.Builder(this).build().apply { addListener(playerListener) }
+        // Audio focus lets car video and this player pause each other
+        player = ExoPlayer.Builder(this)
+            .setAudioAttributes(
+                androidx.media3.common.AudioAttributes.Builder()
+                    .setUsage(androidx.media3.common.C.USAGE_MEDIA)
+                    .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build(),
+                true
+            )
+            .build()
+            .apply { addListener(playerListener) }
         setState(STATE_NONE)
     }
 
