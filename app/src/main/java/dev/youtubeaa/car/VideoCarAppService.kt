@@ -4,7 +4,6 @@ import android.content.Intent
 import androidx.car.app.CarAppService
 import androidx.car.app.CarContext
 import androidx.car.app.Screen
-import androidx.car.app.ScreenManager
 import androidx.car.app.Session
 import androidx.car.app.SessionInfo
 import androidx.car.app.constraints.ConstraintManager
@@ -44,9 +43,7 @@ class VideoSession : Session() {
         val auth = AuthManager(carContext.applicationContext)
         val api = InnertubeClient { auth.getValidAccessToken() }
         val model = BrowseModel(api, lifecycleScope)
-        val surface = CarVideoSurface(carContext, model) {
-            carContext.getCarService(ScreenManager::class.java).push(SearchScreen(carContext, api))
-        }
+        val surface = CarVideoSurface(carContext, model)
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onDestroy(owner: LifecycleOwner) {
                 DebugLog.d("Car video session ended (playing=${VideoPlayback.isPlaying})")

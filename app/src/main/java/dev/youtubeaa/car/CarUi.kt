@@ -41,8 +41,7 @@ import kotlin.math.roundToInt
 @SuppressLint("ViewConstructor")
 class CarUi(
     context: Context,
-    private val model: BrowseModel,
-    private val onSearch: () -> Unit
+    private val model: BrowseModel
 ) : FrameLayout(context) {
 
     private enum class Mode { GRID, PLAYER }
@@ -115,9 +114,13 @@ class CarUi(
 
     /** Insets of the area not covered by the host's own buttons; the video ignores them. */
     fun setSafeInsets(left: Int, top: Int, right: Int, bottom: Int) {
-        browse.setPadding(left, top, right, 0)
-        grid.setPadding(dp(8), 0, dp(8), bottom + miniReserve())
-        controls.getChildAt(0).setPadding(left, top, right, bottom)
+        // The host's floating button only takes the top-right corner, so the top rows stay at the
+        // very top and just keep clear of that corner instead of losing the whole strip
+        browse.setPadding(left, 0, right, 0)
+        browse.getChildAt(0).setPaddingRelative(dp(20), dp(10), top.coerceAtLeast(dp(20)), dp(10))
+        val panel = controls.getChildAt(0) as ViewGroup
+        panel.setPadding(left, 0, right, bottom)
+        panel.getChildAt(0).setPaddingRelative(dp(8), dp(8), top.coerceAtLeast(dp(16)), 0)
         safeBottom = bottom
         if (mode == Mode.GRID) applyMode()
     }
@@ -296,7 +299,6 @@ class CarUi(
             tabs[tab] = chip
             bar.addView(chip, chipParams())
         }
-        bar.addView(chip("Поиск", R.drawable.ic_search).apply { setOnClickListener { onSearch() } }, chipParams())
         browse.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         gridLayout.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
@@ -380,11 +382,11 @@ class CarUi(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        center.addView(iconButton(R.drawable.ic_skip_previous, 40) { VideoPlayback.previous(); scheduleHide() })
-        center.addView(View(context), LinearLayout.LayoutParams(dp(48), 1))
+        center.addView(iconButton(R.drawable.ic_skip_previous, 56) { VideoPlayback.previous(); scheduleHide() })
+        center.addView(View(context), LinearLayout.LayoutParams(dp(40), 1))
         playButton.apply {
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(18), dp(18), dp(18), dp(18))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(0x66000000)
@@ -392,9 +394,9 @@ class CarUi(
             setImageResource(R.drawable.ic_play)
             setOnClickListener { VideoPlayback.togglePlay(); scheduleHide() }
         }
-        center.addView(playButton, LinearLayout.LayoutParams(dp(88), dp(88)))
-        center.addView(View(context), LinearLayout.LayoutParams(dp(48), 1))
-        center.addView(iconButton(R.drawable.ic_skip_next, 40) { VideoPlayback.next(); scheduleHide() })
+        center.addView(playButton, LinearLayout.LayoutParams(dp(104), dp(104)))
+        center.addView(View(context), LinearLayout.LayoutParams(dp(40), 1))
+        center.addView(iconButton(R.drawable.ic_skip_next, 56) { VideoPlayback.next(); scheduleHide() })
         panel.addView(center, LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
 
         statusText.apply {
@@ -678,7 +680,7 @@ class CarUi(
         private const val TYPE_TILE = 0
         private const val TYPE_FOOTER = 1
         private const val TILE_MIN_DP = 270f
-        private const val MINI_W = 320
+        private const val MINI_W = 288
         private const val HIDE_MS = 4_000L
         private const val DOUBLE_TAP_MS = 450L
         private val BG = Color.parseColor("#0F0F0F")

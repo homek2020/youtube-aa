@@ -18,8 +18,7 @@ import dev.youtubeaa.DebugLog
  */
 class CarVideoSurface(
     private val carContext: CarContext,
-    private val model: BrowseModel,
-    private val onSearch: () -> Unit
+    private val model: BrowseModel
 ) : SurfaceCallback {
 
     private var virtualDisplay: VirtualDisplay? = null
@@ -47,7 +46,7 @@ class CarVideoSurface(
         virtualDisplay = display
 
         presentation = Presentation(carContext, display.display).apply {
-            val view = CarUi(context, model, onSearch)
+            val view = CarUi(context, model)
             ui = view
             setContentView(view)
             show()
