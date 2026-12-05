@@ -2,6 +2,7 @@ package dev.youtubeaa.api
 
 import com.google.gson.Gson
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import dev.youtubeaa.DebugLog
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,7 @@ class InnertubeClient(
     private val gson = Gson()
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+    private val VIDEO_KEYS = listOf("tileRenderer", "lockupViewModel", "videoRenderer", "compactVideoRenderer", "gridVideoRenderer")
     private val API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
     private val BASE = "https://www.youtube.com/youtubei/v1"
     private val CLIENT_VERSION = "7.20250120.19.00"
@@ -48,7 +50,45 @@ class InnertubeClient(
     private suspend fun browse(browseId: String, continuation: String?): FeedPage {
         val root = post("browse", if (continuation == null) browseBody(browseId) else continuationBody(continuation))
         val page = if (continuation == null) parseAnyBrowse(root) else parseContinuation(root)
-        return page.also { logIfEmpty("browse $browseId", it, root) }
+        return orDeepScan(page, root).also { logIfEmpty("browse $browseId", it, root) }
+    }
+
+    /**
+     * YouTube keeps moving pages to new layouts (e.g. lockupViewModel). When the known paths
+     * find nothing, walk the whole response for anything that looks like a video.
+     */
+    private fun orDeepScan(page: FeedPage, root: JsonObject): FeedPage {
+        if (page.items.isNotEmpty()) return page
+        val items = LinkedHashMap<String, VideoItem>()
+        var token: String? = null
+        fun walk(el: JsonElement) {
+            when {
+                el.isJsonArray -> el.asJsonArray.forEach { walk(it) }
+                el.isJsonObject -> {
+                    val o = el.asJsonObject
+                    if (VIDEO_KEYS.any { o.has(it) }) {
+                        parseVideoRenderer(o)?.let { items.putIfAbsent(it.videoId, it) }
+                        return
+                    }
+                    if (token == null) {
+                        token = o.obj("continuationItemRenderer")?.let { findContinuationCommand(it) }
+                            ?: o.obj("nextContinuationData")?.str("continuation")
+                    }
+                    o.entrySet().forEach { (_, v) -> walk(v) }
+                }
+            }
+        }
+        walk(root)
+        if (items.isNotEmpty()) DebugLog.d("Deep scan found ${items.size} videos")
+        return FeedPage(items.values.toList(), token ?: page.continuation)
+    }
+
+    private fun findContinuationCommand(el: JsonElement): String? {
+        if (el.isJsonArray) return el.asJsonArray.firstNotNullOfOrNull { findContinuationCommand(it) }
+        if (!el.isJsonObject) return null
+        val o = el.asJsonObject
+        o.obj("continuationCommand")?.str("token")?.let { return it }
+        return o.entrySet().firstNotNullOfOrNull { (_, v) -> findContinuationCommand(v) }
     }
 
     suspend fun search(query: String, continuation: String? = null): FeedPage {
@@ -59,7 +99,7 @@ class InnertubeClient(
         }
         val root = post("search", body)
         val page = if (continuation == null) parseSearchResults(root) else parseContinuation(root)
-        return page.also { logIfEmpty("search", it, root) }
+        return orDeepScan(page, root).also { logIfEmpty("search", it, root) }
     }
 
     private fun logIfEmpty(what: String, page: FeedPage, root: JsonObject) {
@@ -216,6 +256,7 @@ class InnertubeClient(
 
     private fun parseVideoRenderer(obj: JsonObject): VideoItem? {
         obj.obj("tileRenderer")?.let { return parseTileRenderer(it) }
+        obj.obj("lockupViewModel")?.let { return parseLockup(it) }
 
         val r = obj.obj("compactVideoRenderer")
             ?: obj.obj("videoRenderer")
@@ -269,6 +310,47 @@ class InnertubeClient(
             duration = duration,
             views = lineTexts.getOrNull(1) ?: ""
         )
+    }
+
+    // Newer layout used for search results and subscriptions
+    private fun parseLockup(l: JsonObject): VideoItem? {
+        val type = l.str("contentType")
+        if (type != null && !type.contains("VIDEO")) return null
+        val videoId = l.str("contentId") ?: return null
+
+        val meta = l.obj("metadata")?.obj("lockupMetadataViewModel")
+        val title = meta?.obj("title")?.str("content") ?: return null
+        val rows = meta.obj("metadata")?.obj("contentMetadataViewModel")?.arr("metadataRows")
+            ?.mapNotNull { row ->
+                row.asJsonObject.arr("metadataParts")
+                    ?.mapNotNull { it.asJsonObject.obj("text")?.str("content") }
+                    ?.filter { it.isNotBlank() }
+                    ?.joinToString(" • ")
+                    ?.takeIf { it.isNotBlank() }
+            }.orEmpty()
+
+        val image = l.obj("contentImage")
+        val thumbnail = image?.obj("thumbnailViewModel")?.obj("image")?.arr("sources")
+            ?.lastOrNull()?.asJsonObject?.str("url")
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val duration = image?.let { findBadgeText(it) } ?: ""
+
+        return VideoItem(
+            videoId = videoId,
+            title = title,
+            channel = rows.getOrNull(0) ?: "",
+            thumbnailUrl = thumbnail,
+            duration = duration,
+            views = rows.getOrNull(1) ?: ""
+        )
+    }
+
+    private fun findBadgeText(el: JsonElement): String? {
+        if (el.isJsonArray) return el.asJsonArray.firstNotNullOfOrNull { findBadgeText(it) }
+        if (!el.isJsonObject) return null
+        val o = el.asJsonObject
+        o.obj("thumbnailBadgeViewModel")?.str("text")?.takeIf { it.contains(':') }?.let { return it }
+        return o.entrySet().firstNotNullOfOrNull { (_, v) -> findBadgeText(v) }
     }
 
     private fun JsonObject.text(): String? =
