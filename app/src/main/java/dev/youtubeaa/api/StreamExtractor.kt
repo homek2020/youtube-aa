@@ -49,6 +49,10 @@ object StreamExtractor {
 
             fun progressive(s: Stream) = s.isUrl && s.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
 
+            DebugLog.d("Video-only streams: " + extractor.videoOnlyStreams.joinToString {
+                "${it.height}p ${it.codec} ${it.deliveryMethod}"
+            }.take(800))
+
             // H.264 decodes in hardware on practically every phone
             val videoOnly = extractor.videoOnlyStreams
                 .filter { progressive(it) && it.height in 1..maxHeight && it.codec?.startsWith("avc1") == true }

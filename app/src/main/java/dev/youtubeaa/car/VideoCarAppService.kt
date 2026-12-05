@@ -40,13 +40,16 @@ class VideoCarAppService : CarAppService() {
 class VideoSession : Session() {
     override fun onCreateScreen(intent: Intent): Screen {
         DebugLog.d("Car video session started")
-        val player = CarVideoPlayer(carContext)
+        val surface = CarVideoSurface(carContext)
         lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onDestroy(owner: LifecycleOwner) = player.release()
+            override fun onDestroy(owner: LifecycleOwner) {
+                DebugLog.d("Car video session ended (playing=${VideoPlayback.isPlaying})")
+                surface.release()
+            }
         })
         val auth = AuthManager(carContext.applicationContext)
         val api = InnertubeClient { auth.getValidAccessToken() }
-        return PlayerScreen(carContext, player, api)
+        return PlayerScreen(carContext, api)
     }
 }
 
@@ -64,37 +67,43 @@ private fun CarContext.listLimit(): Int =
 private fun VideoItem.subtitle() = listOf(channel, duration).filter { it.isNotBlank() }.joinToString(" · ")
 
 /** Full-screen video with controls in the action strips. */
-class PlayerScreen(
-    carContext: CarContext,
-    private val player: CarVideoPlayer,
-    private val api: InnertubeClient
-) : Screen(carContext) {
+class PlayerScreen(carContext: CarContext, private val api: InnertubeClient) : Screen(carContext) {
+
+    private var shownPlaying = VideoPlayback.isPlaying
+    private val onPlaybackChanged: () -> Unit = {
+        // Only the play/pause icon depends on playback; avoid needless template refreshes
+        if (VideoPlayback.isPlaying != shownPlaying) invalidate()
+    }
 
     init {
-        player.onStateChanged = { invalidate() }
+        VideoPlayback.addListener(onPlaybackChanged)
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) = VideoPlayback.removeListener(onPlaybackChanged)
+        })
     }
 
     override fun onGetTemplate(): Template {
+        shownPlaying = VideoPlayback.isPlaying
         val actions = ActionStrip.Builder()
             .addAction(
                 Action.Builder()
                     .setTitle("Видео")
-                    .setOnClickListener { screenManager.push(MenuScreen(carContext, player, api)) }
+                    .setOnClickListener { screenManager.push(MenuScreen(carContext, api)) }
                     .build()
             )
-            .addAction(carContext.iconAction(if (player.isPlaying) R.drawable.ic_pause else R.drawable.ic_play) {
-                player.togglePlay()
+            .addAction(carContext.iconAction(if (shownPlaying) R.drawable.ic_pause else R.drawable.ic_play) {
+                VideoPlayback.togglePlay()
             })
-            .addAction(carContext.iconAction(R.drawable.ic_skip_previous) { player.previous() })
-            .addAction(carContext.iconAction(R.drawable.ic_skip_next) { player.next() })
+            .addAction(carContext.iconAction(R.drawable.ic_skip_previous) { VideoPlayback.previous() })
+            .addAction(carContext.iconAction(R.drawable.ic_skip_next) { VideoPlayback.next() })
             .build()
 
         val builder = NavigationTemplate.Builder().setActionStrip(actions)
         if (carContext.carAppApiLevel >= CarAppApiLevels.LEVEL_2) {
             builder.setMapActionStrip(
                 ActionStrip.Builder()
-                    .addAction(carContext.iconAction(R.drawable.ic_rewind) { player.seekBy(-10_000) })
-                    .addAction(carContext.iconAction(R.drawable.ic_forward) { player.seekBy(30_000) })
+                    .addAction(carContext.iconAction(R.drawable.ic_rewind) { VideoPlayback.seekBy(-10_000) })
+                    .addAction(carContext.iconAction(R.drawable.ic_forward) { VideoPlayback.seekBy(30_000) })
                     .build()
             )
         }
@@ -102,11 +111,7 @@ class PlayerScreen(
     }
 }
 
-class MenuScreen(
-    carContext: CarContext,
-    private val player: CarVideoPlayer,
-    private val api: InnertubeClient
-) : Screen(carContext) {
+class MenuScreen(carContext: CarContext, private val api: InnertubeClient) : Screen(carContext) {
 
     override fun onGetTemplate(): Template {
         fun browse(title: String, open: () -> Screen) =
@@ -114,9 +119,9 @@ class MenuScreen(
                 .setOnClickListener { screenManager.push(open()) }.build()
 
         val list = ItemList.Builder()
-            .addItem(browse("Главная") { VideoListScreen(carContext, player, "Главная", { api.getHomeFeed(it) }) })
-            .addItem(browse("Подписки") { VideoListScreen(carContext, player, "Подписки", { api.getSubscriptionsFeed(it) }) })
-            .addItem(browse("Поиск") { SearchScreen(carContext, player, api) })
+            .addItem(browse("Главная") { VideoListScreen(carContext, "Главная", { api.getHomeFeed(it) }) })
+            .addItem(browse("Подписки") { VideoListScreen(carContext, "Подписки", { api.getSubscriptionsFeed(it) }) })
+            .addItem(browse("Поиск") { SearchScreen(carContext, api) })
             .build()
 
         return ListTemplate.Builder()
@@ -130,7 +135,6 @@ class MenuScreen(
 /** Paged video list: shows as many rows as the car allows, plus a "more" row. */
 class VideoListScreen(
     carContext: CarContext,
-    private val player: CarVideoPlayer,
     private val title: String,
     private val load: suspend (continuation: String?) -> FeedPage,
     initial: FeedPage? = null
@@ -182,7 +186,7 @@ class VideoListScreen(
             val row = Row.Builder()
                 .setTitle(v.title.ifBlank { "Без названия" })
                 .setOnClickListener {
-                    player.play(v, videos.toList())
+                    VideoPlayback.play(v, videos.toList())
                     screenManager.popToRoot()
                 }
             v.subtitle().takeIf { it.isNotEmpty() }?.let { row.addText(it) }
@@ -206,11 +210,7 @@ class VideoListScreen(
     }
 }
 
-class SearchScreen(
-    carContext: CarContext,
-    private val player: CarVideoPlayer,
-    private val api: InnertubeClient
-) : Screen(carContext) {
+class SearchScreen(carContext: CarContext, private val api: InnertubeClient) : Screen(carContext) {
 
     private var query = ""
     private var results: FeedPage? = null
@@ -256,7 +256,7 @@ class SearchScreen(
             val row = Row.Builder()
                 .setTitle(v.title.ifBlank { "Без названия" })
                 .setOnClickListener {
-                    player.play(v, page.items)
+                    VideoPlayback.play(v, page.items)
                     screenManager.popToRoot()
                 }
             v.subtitle().takeIf { it.isNotEmpty() }?.let { row.addText(it) }
@@ -269,7 +269,7 @@ class SearchScreen(
                     .setBrowsable(true)
                     .setOnClickListener {
                         screenManager.push(
-                            VideoListScreen(carContext, player, q, { api.search(q, it) }, initial = page)
+                            VideoListScreen(carContext, q, { api.search(q, it) }, initial = page)
                         )
                     }
                     .build()

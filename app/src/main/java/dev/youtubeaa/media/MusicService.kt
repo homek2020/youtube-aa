@@ -1,7 +1,16 @@
 package dev.youtubeaa.media
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.media.session.MediaButtonReceiver
+import dev.youtubeaa.PlaybackSupport
+import dev.youtubeaa.R
 import android.net.Uri
 import android.os.Bundle
 import android.support.v4.media.MediaBrowserCompat.MediaItem
@@ -46,6 +55,7 @@ class MusicService : MediaBrowserServiceCompat() {
     private var currentIndex: Int = -1
 
     companion object {
+        private const val NOTIFICATION_ID = 1
         const val ROOT_ID = "ROOT"
         const val HOME_ID = "HOME"
         const val SUBS_ID = "SUBSCRIPTIONS"
@@ -75,7 +85,9 @@ class MusicService : MediaBrowserServiceCompat() {
         sessionToken = session.sessionToken
 
         // Audio focus lets car video and this player pause each other
+        PlaybackSupport.ensureChannel(this)
         player = ExoPlayer.Builder(this)
+            .setLoadControl(PlaybackSupport.loadControl())
             .setAudioAttributes(
                 androidx.media3.common.AudioAttributes.Builder()
                     .setUsage(androidx.media3.common.C.USAGE_MEDIA)
@@ -334,10 +346,77 @@ class MusicService : MediaBrowserServiceCompat() {
             builder.setErrorMessage(ERROR_CODE_APP_ERROR, error)
         }
         session.setPlaybackState(builder.build())
+        updateForeground(state)
+    }
+
+    // ---- Foreground: keeps playback alive while another app (e.g. maps) is on screen ----
+
+    private var isForeground = false
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+            // Started via startForegroundService: must enter foreground even if nothing plays
+            if (!isForeground) {
+                enterForeground()
+                if (!player.isPlaying) leaveForeground(remove = true)
+            }
+            MediaButtonReceiver.handleIntent(session, intent)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun updateForeground(state: Int) {
+        when (state) {
+            STATE_PLAYING, STATE_BUFFERING ->
+                if (!isForeground) enterForeground()
+                else notificationManager().notify(NOTIFICATION_ID, buildNotification())
+            STATE_PAUSED -> if (isForeground) {
+                leaveForeground(remove = false)
+                notificationManager().notify(NOTIFICATION_ID, buildNotification())
+            }
+            else -> if (isForeground) leaveForeground(remove = true)
+        }
+    }
+
+    private fun enterForeground() {
+        try {
+            ContextCompat.startForegroundService(applicationContext, Intent(applicationContext, MusicService::class.java))
+            ServiceCompat.startForeground(
+                this, NOTIFICATION_ID, buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+            isForeground = true
+        } catch (e: Exception) {
+            DebugLog.e("Audio: cannot enter foreground", e)
+        }
+    }
+
+    private fun leaveForeground(remove: Boolean) {
+        ServiceCompat.stopForeground(
+            this,
+            if (remove) ServiceCompat.STOP_FOREGROUND_REMOVE else ServiceCompat.STOP_FOREGROUND_DETACH
+        )
+        isForeground = false
+        if (remove) stopSelf()
+    }
+
+    private fun notificationManager() = getSystemService(NotificationManager::class.java)
+
+    private fun buildNotification(): Notification {
+        val md = session.controller.metadata
+        return NotificationCompat.Builder(this, PlaybackSupport.CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_play)
+            .setContentTitle(md?.getString(METADATA_KEY_TITLE) ?: "YouTube AA")
+            .setContentText(md?.getString(METADATA_KEY_ARTIST))
+            .setContentIntent(session.controller.sessionActivity)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setStyle(androidx.media.app.NotificationCompat.MediaStyle().setMediaSession(session.sessionToken))
+            .build()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        if (isForeground) ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         scope.cancel()
         session.release()
         player.release()
