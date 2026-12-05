@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.car.app.CarAppService
 import androidx.car.app.CarContext
 import androidx.car.app.Screen
+import androidx.car.app.ScreenManager
 import androidx.car.app.Session
 import androidx.car.app.SessionInfo
 import androidx.car.app.constraints.ConstraintManager
@@ -39,16 +40,19 @@ class VideoCarAppService : CarAppService() {
 
 class VideoSession : Session() {
     override fun onCreateScreen(intent: Intent): Screen {
-        DebugLog.d("Car video session started")
-        val surface = CarVideoSurface(carContext)
+        DebugLog.d("Car video session started, car API ${carContext.carAppApiLevel}")
+        val auth = AuthManager(carContext.applicationContext)
+        val api = InnertubeClient { auth.getValidAccessToken() }
+        val model = BrowseModel(api, lifecycleScope)
+        val surface = CarVideoSurface(carContext, model) {
+            carContext.getCarService(ScreenManager::class.java).push(SearchScreen(carContext, api))
+        }
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onDestroy(owner: LifecycleOwner) {
                 DebugLog.d("Car video session ended (playing=${VideoPlayback.isPlaying})")
                 surface.release()
             }
         })
-        val auth = AuthManager(carContext.applicationContext)
-        val api = InnertubeClient { auth.getValidAccessToken() }
         return PlayerScreen(carContext, api)
     }
 }
@@ -66,13 +70,13 @@ private fun CarContext.listLimit(): Int =
 
 private fun VideoItem.subtitle() = listOf(channel, duration).filter { it.isNotBlank() }.joinToString(" · ")
 
-/** Full-screen video with controls in the action strips. */
+/** Root screen: the surface shows the grid/player; the template only adds host buttons. */
 class PlayerScreen(carContext: CarContext, private val api: InnertubeClient) : Screen(carContext) {
 
     private var shownPlaying = VideoPlayback.isPlaying
     private val onPlaybackChanged: () -> Unit = {
         // Only the play/pause icon depends on playback; avoid needless template refreshes
-        if (VideoPlayback.isPlaying != shownPlaying) invalidate()
+        if (carContext.carAppApiLevel < CarAppApiLevels.LEVEL_5 && VideoPlayback.isPlaying != shownPlaying) invalidate()
     }
 
     init {
@@ -84,21 +88,43 @@ class PlayerScreen(carContext: CarContext, private val api: InnertubeClient) : S
 
     override fun onGetTemplate(): Template {
         shownPlaying = VideoPlayback.isPlaying
-        val actions = ActionStrip.Builder()
-            .addAction(
-                Action.Builder()
-                    .setTitle("Видео")
-                    .setOnClickListener { screenManager.push(MenuScreen(carContext, api)) }
+        val builder = NavigationTemplate.Builder()
+
+        if (carContext.carAppApiLevel >= CarAppApiLevels.LEVEL_5) {
+            // Taps reach the surface, so the grid and the player controls are drawn there.
+            // The host still requires an action strip: keep it to a single search button.
+            builder.setActionStrip(
+                ActionStrip.Builder()
+                    .addAction(carContext.iconAction(R.drawable.ic_search) {
+                        screenManager.push(SearchScreen(carContext, api))
+                    })
                     .build()
             )
-            .addAction(carContext.iconAction(if (shownPlaying) R.drawable.ic_pause else R.drawable.ic_play) {
-                VideoPlayback.togglePlay()
-            })
-            .addAction(carContext.iconAction(R.drawable.ic_skip_previous) { VideoPlayback.previous() })
-            .addAction(carContext.iconAction(R.drawable.ic_skip_next) { VideoPlayback.next() })
-            .build()
+            // The pan action is what makes the host forward drag/fling gestures (grid scrolling)
+            builder.setMapActionStrip(
+                ActionStrip.Builder()
+                    .addAction(Action.Builder(Action.PAN).setIcon(carContext.icon(R.drawable.ic_pan)).build())
+                    .build()
+            )
+            return builder.build()
+        }
 
-        val builder = NavigationTemplate.Builder().setActionStrip(actions)
+        // Older hosts don't deliver taps: fall back to template lists and strip buttons
+        builder.setActionStrip(
+            ActionStrip.Builder()
+                .addAction(
+                    Action.Builder()
+                        .setTitle("Видео")
+                        .setOnClickListener { screenManager.push(MenuScreen(carContext, api)) }
+                        .build()
+                )
+                .addAction(carContext.iconAction(if (shownPlaying) R.drawable.ic_pause else R.drawable.ic_play) {
+                    VideoPlayback.togglePlay()
+                })
+                .addAction(carContext.iconAction(R.drawable.ic_skip_previous) { VideoPlayback.previous() })
+                .addAction(carContext.iconAction(R.drawable.ic_skip_next) { VideoPlayback.next() })
+                .build()
+        )
         if (carContext.carAppApiLevel >= CarAppApiLevels.LEVEL_2) {
             builder.setMapActionStrip(
                 ActionStrip.Builder()

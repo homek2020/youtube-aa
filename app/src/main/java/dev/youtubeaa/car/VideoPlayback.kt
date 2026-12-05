@@ -45,6 +45,17 @@ object VideoPlayback {
 
     val isPlaying: Boolean get() = exo?.isPlaying == true
     val isBuffering: Boolean get() = exo?.playbackState == Player.STATE_BUFFERING
+    val position: Long get() = exo?.currentPosition ?: 0
+    val bufferedPosition: Long get() = exo?.bufferedPosition ?: 0
+    val duration: Long get() = exo?.duration?.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
+    /** Bumped on every user pick, so the car UI can open the player even for the same video. */
+    var playSerial = 0
+        private set
+
+    fun seekToFraction(fraction: Float) {
+        val d = duration
+        if (d > 0) exo?.seekTo((d * fraction.coerceIn(0f, 1f)).toLong())
+    }
 
     fun init(context: Context) {
         if (!::appContext.isInitialized) appContext = context.applicationContext
@@ -91,6 +102,7 @@ object VideoPlayback {
     fun play(video: VideoItem, list: List<VideoItem>) {
         queue = list.ifEmpty { listOf(video) }
         index = queue.indexOfFirst { it.videoId == video.videoId }.coerceAtLeast(0)
+        playSerial++
         load()
     }
 
