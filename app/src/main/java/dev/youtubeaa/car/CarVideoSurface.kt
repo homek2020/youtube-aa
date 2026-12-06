@@ -34,22 +34,31 @@ class CarVideoSurface(
     }
 
     override fun onSurfaceAvailable(container: SurfaceContainer) {
-        val surface = container.surface ?: return
+        val surface = container.surface
+        DebugLog.d(
+            "Car surface ${container.width}x${container.height} @${container.dpi}dpi, " +
+                "valid=${surface?.isValid}, car API ${carContext.carAppApiLevel}, host ${carContext.hostInfo?.packageName}"
+        )
+        if (surface == null) return
         releaseDisplay()
         surfaceSize = container.width to container.height
-        DebugLog.d("Car surface ${container.width}x${container.height} @${container.dpi}dpi, car API ${carContext.carAppApiLevel}")
 
-        val display = carContext.getSystemService(DisplayManager::class.java).createVirtualDisplay(
-            "YouTubeAA-video", container.width, container.height, container.dpi, surface,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-        )
-        virtualDisplay = display
+        try {
+            val display = carContext.getSystemService(DisplayManager::class.java).createVirtualDisplay(
+                "YouTubeAA-video", container.width, container.height, container.dpi, surface,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            )
+            virtualDisplay = display
 
-        presentation = Presentation(carContext, display.display).apply {
-            val view = CarUi(context, model)
-            ui = view
-            setContentView(view)
-            show()
+            presentation = Presentation(carContext, display.display).apply {
+                val view = CarUi(context, model)
+                ui = view
+                setContentView(view)
+                show()
+            }
+            DebugLog.d("Car UI shown on display ${display.display.displayId}")
+        } catch (e: Exception) {
+            DebugLog.e("Car UI could not be shown", e)
         }
         visibleArea?.let { applyInsets(it) }
     }
@@ -67,7 +76,10 @@ class CarVideoSurface(
         ui?.setSafeInsets(area.left, area.top, w - area.right, h - area.bottom)
     }
 
-    override fun onSurfaceDestroyed(container: SurfaceContainer) = releaseDisplay()
+    override fun onSurfaceDestroyed(container: SurfaceContainer) {
+        DebugLog.d("Car surface destroyed")
+        releaseDisplay()
+    }
 
     override fun onClick(x: Float, y: Float) {
         ui?.tap(x, y)

@@ -1,13 +1,19 @@
 package dev.youtubeaa.car
 
 import android.content.Context
+import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.VideoSize
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.dash.manifest.DashManifestParser
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import dev.youtubeaa.DebugLog
@@ -19,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
 
 /**
  * Process-wide video player. It outlives the car screen, so opening maps keeps the sound
@@ -47,7 +54,9 @@ object VideoPlayback {
     val isBuffering: Boolean get() = exo?.playbackState == Player.STATE_BUFFERING
     val position: Long get() = exo?.currentPosition ?: 0
     val bufferedPosition: Long get() = exo?.bufferedPosition ?: 0
-    val duration: Long get() = exo?.duration?.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0
+    /** From the player, or from YouTube's metadata while the player doesn't know it yet. */
+    val duration: Long get() = exo?.duration?.takeIf { it != C.TIME_UNSET && it > 0 } ?: knownDurationMs
+    private var knownDurationMs = 0L
     /** Bumped on every user pick, so the car UI can open the player even for the same video. */
     var playSerial = 0
         private set
@@ -93,6 +102,15 @@ object VideoPlayback {
             notifyChanged()
         }
 
+        // These two tell whether a "no picture in the car" problem is decoding or drawing
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0) DebugLog.d("Video size ${videoSize.width}x${videoSize.height}")
+        }
+
+        override fun onRenderedFirstFrame() {
+            DebugLog.d("First video frame rendered (seekable=${exo?.isCurrentMediaItemSeekable}, duration=${duration / 1000}s)")
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             DebugLog.e("Video player error ${error.errorCodeName}", error)
             fail("Ошибка воспроизведения: ${error.errorCodeName}")
@@ -123,8 +141,9 @@ object VideoPlayback {
 
     fun seekBy(ms: Long) {
         val p = exo ?: return
-        val duration = p.duration.takeIf { it != C.TIME_UNSET } ?: Long.MAX_VALUE
-        p.seekTo((p.currentPosition + ms).coerceIn(0, duration))
+        val d = duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+        if (!p.isCurrentMediaItemSeekable) DebugLog.d("Seek on a non-seekable stream")
+        p.seekTo((p.currentPosition + ms).coerceIn(0, d))
     }
 
     private fun load() {
@@ -132,6 +151,7 @@ object VideoPlayback {
         val p = player()
         p.stop()
         status = "Загрузка…"
+        knownDurationMs = 0
         notifyChanged()
         VideoPlaybackService.start(appContext, video.title)
 
@@ -142,15 +162,31 @@ object VideoPlayback {
                 fail("Не удалось получить видео")
                 return@launch
             }
-            val factory = ProgressiveMediaSource.Factory(DefaultHttpDataSource.Factory())
-            val videoSource = factory.createMediaSource(MediaItem.fromUri(streams.videoUrl))
+            knownDurationMs = streams.durationMs
+            val videoSource = mediaSource(streams.videoUrl, streams.videoManifest)
             val source = streams.audioUrl
-                ?.let { MergingMediaSource(videoSource, factory.createMediaSource(MediaItem.fromUri(it))) }
+                ?.let { MergingMediaSource(true, videoSource, mediaSource(it, streams.audioManifest)) }
                 ?: videoSource
             p.setMediaSource(source)
             p.prepare()
             p.play()
         }
+    }
+
+    private val httpFactory = DefaultHttpDataSource.Factory()
+
+    /** DASH (seekable, known length) when a manifest could be built, plain progressive otherwise. */
+    private fun mediaSource(url: String, manifest: String?): MediaSource {
+        if (manifest != null) {
+            runCatching {
+                val parsed = DashManifestParser().parse(Uri.parse(url), ByteArrayInputStream(manifest.toByteArray()))
+                return DashMediaSource.Factory(httpFactory).createMediaSource(
+                    parsed,
+                    MediaItem.Builder().setUri(url).setMimeType(MimeTypes.APPLICATION_MPD).build()
+                )
+            }.onFailure { DebugLog.e("DASH source failed, using progressive", it) }
+        }
+        return ProgressiveMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(url))
     }
 
     private fun fail(message: String) {

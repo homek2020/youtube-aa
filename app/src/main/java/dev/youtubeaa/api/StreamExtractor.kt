@@ -7,6 +7,9 @@ import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.services.youtube.dashmanifestcreators.YoutubeProgressiveDashManifestCreator
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.Stream
 import org.schabi.newpipe.extractor.ServiceList
@@ -34,43 +37,81 @@ object StreamExtractor {
             extractor.fetchPage()
             val streams = extractor.audioStreams
             DebugLog.d("NewPipe: ${streams.size} audio streams for $videoId")
-            streams.maxByOrNull { it.averageBitrate }?.content
+            pickAudio(streams.filter { it.isUrl })?.content
         }.onFailure { DebugLog.e("NewPipe failed for $videoId", it) }.getOrNull()
     }
 
-    /** Video URL plus a separate audio URL when YouTube only serves video-only streams. */
-    data class VideoStreams(val videoUrl: String, val audioUrl: String?, val height: Int)
+    /**
+     * Many videos now carry auto-dubbed tracks next to the original one. Prefer the track YouTube
+     * marks as original; fall back to untagged tracks (videos with a single language).
+     */
+    private fun pickAudio(all: List<AudioStream>): AudioStream? {
+        if (all.isEmpty()) return null
+        val original = all.filter { it.audioTrackType == AudioTrackType.ORIGINAL }
+            .ifEmpty { all.filter { it.audioTrackType == null } }
+            .ifEmpty { all }
+        val tracks = all.mapNotNull { s -> s.audioTrackName?.let { "$it(${s.audioTrackType})" } }.distinct()
+        if (tracks.size > 1) DebugLog.d("Audio tracks: ${tracks.joinToString()}")
+        return original.filter { it.format == MediaFormat.M4A }.maxByOrNull { it.averageBitrate }
+            ?: original.maxByOrNull { it.averageBitrate }
+    }
+
+    /**
+     * What the player needs for one video. A DASH manifest is built for each separate stream
+     * when possible: plain progressive requests of YouTube's video-only files often come
+     * without a usable index, which leaves the player without duration and seeking.
+     */
+    data class VideoStreams(
+        val videoUrl: String,
+        val videoManifest: String?,
+        val audioUrl: String?,
+        val audioManifest: String?,
+        val height: Int,
+        val durationMs: Long
+    )
 
     suspend fun getVideoStreams(videoId: String, maxHeight: Int = 720): VideoStreams? = withContext(Dispatchers.IO) {
         init()
         runCatching {
             val extractor = ServiceList.YouTube.getStreamExtractor("https://www.youtube.com/watch?v=$videoId")
             extractor.fetchPage()
+            val durationSec = extractor.length
 
             fun progressive(s: Stream) = s.isUrl && s.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
-
-            DebugLog.d("Video-only streams: " + extractor.videoOnlyStreams.joinToString {
-                "${it.height}p ${it.codec} ${it.deliveryMethod}"
-            }.take(800))
+            fun manifest(s: Stream): String? {
+                val itag = s.itagItem ?: return null
+                return runCatching {
+                    YoutubeProgressiveDashManifestCreator.fromProgressiveStreamingUrl(s.content, itag, durationSec)
+                }.onFailure { DebugLog.e("DASH manifest failed for itag ${itag.id}", it) }.getOrNull()
+            }
 
             // H.264 decodes in hardware on practically every phone
             val videoOnly = extractor.videoOnlyStreams
                 .filter { progressive(it) && it.height in 1..maxHeight && it.codec?.startsWith("avc1") == true }
                 .maxByOrNull { it.height }
-            val audio = extractor.audioStreams.filter { progressive(it) }.let { all ->
-                all.filter { it.format == MediaFormat.M4A }.maxByOrNull { it.averageBitrate }
-                    ?: all.maxByOrNull { it.averageBitrate }
-            }
+            val audio = pickAudio(extractor.audioStreams.filter { progressive(it) })
 
             val result = if (videoOnly != null && audio != null) {
-                VideoStreams(videoOnly.content, audio.content, videoOnly.height)
+                VideoStreams(
+                    videoUrl = videoOnly.content,
+                    videoManifest = manifest(videoOnly),
+                    audioUrl = audio.content,
+                    audioManifest = manifest(audio),
+                    height = videoOnly.height,
+                    durationMs = durationSec * 1000
+                )
             } else {
                 extractor.videoStreams
                     .filter { progressive(it) && !it.isVideoOnly }
                     .maxByOrNull { it.height }
-                    ?.let { VideoStreams(it.content, null, it.height) }
+                    ?.let { VideoStreams(it.content, null, null, null, it.height, durationSec * 1000) }
             }
-            DebugLog.d("NewPipe video $videoId: ${result?.height ?: "none"}p" + if (result?.audioUrl != null) " + separate audio" else "")
+            DebugLog.d(
+                "NewPipe video $videoId: ${result?.height ?: "none"}p, ${durationSec}s" +
+                    (if (result?.audioUrl != null) " + separate audio" else "") +
+                    (if (result?.videoManifest != null) ", DASH" else ", progressive") +
+                    (audio?.audioTrackName?.let { ", audio: $it" } ?: "")
+            )
             result
         }.onFailure { DebugLog.e("NewPipe video failed for $videoId", it) }.getOrNull()
     }

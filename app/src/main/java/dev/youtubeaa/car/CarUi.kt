@@ -14,6 +14,7 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.InputDevice
+import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -24,7 +25,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
-import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -55,7 +55,7 @@ class CarUi(
     private val videoBox = FrameLayout(context)
     private val controls = FrameLayout(context)
 
-    private val playerView = PlayerView(context)
+    private val playerView = LayoutInflater.from(context).inflate(R.layout.car_player_view, null) as PlayerView
     private val miniTouch = View(context)
 
     private val tabs = mutableMapOf<BrowseModel.Tab, TextView>()
@@ -342,14 +342,7 @@ class CarUi(
 
     private fun buildVideoBox() {
         videoBox.setBackgroundColor(Color.BLACK)
-        playerView.apply {
-            useController = false
-            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-            setShutterBackgroundColor(Color.BLACK)
-            setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
-            setKeepContentOnPlayerReset(true)
-            player = VideoPlayback.player()
-        }
+        playerView.player = VideoPlayback.player()
         videoBox.addView(playerView, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         miniTouch.setOnClickListener { setMode(Mode.PLAYER) }
         videoBox.addView(miniTouch, LayoutParams(MATCH_PARENT, MATCH_PARENT))
