@@ -42,6 +42,7 @@ class VideoSession : Session() {
         DebugLog.d("Car video session started, car API ${carContext.carAppApiLevel}")
         val auth = AuthManager(carContext.applicationContext)
         val api = InnertubeClient { auth.getValidAccessToken() }
+        VideoPlayback.api = api
         val model = BrowseModel(api, lifecycleScope)
         val surface = CarVideoSurface(carContext, model)
         lifecycle.addObserver(object : DefaultLifecycleObserver {

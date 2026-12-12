@@ -25,11 +25,13 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import dev.youtubeaa.DebugLog
 import dev.youtubeaa.PlaybackSupport
+import dev.youtubeaa.api.InnertubeClient
 import dev.youtubeaa.api.StreamExtractor
 import dev.youtubeaa.api.VideoItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
@@ -146,6 +148,7 @@ object VideoPlayback {
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) status = null
+            if (isPlaying) markWatchStarted() else flushWatch()
             notifyChanged()
         }
 
@@ -169,6 +172,90 @@ object VideoPlayback {
             DebugLog.e("Video player error ${error.errorCodeName}", error)
             fail("Ошибка воспроизведения: ${error.errorCodeName}")
         }
+    }
+
+    // ---- watch history ----
+    // YouTube only lists a video in History (with the red resume bar) after its stats pings, which
+    // our own player has to send: one "playback" ping when it starts, then "watchtime" pings
+    // with the position on pause, every minute, and when switching or stopping.
+
+    /** Set by the car session; without it nothing is reported. */
+    var api: InnertubeClient? = null
+
+    private class Watch(val videoId: String, val tracking: InnertubeClient.WatchTracking, val cpn: String) {
+        var started = false
+        var lastSentMs = -1L
+    }
+
+    private var watch: Watch? = null
+    private var watchTicker: Job? = null
+
+    private fun fetchWatchTracking(videoId: String) {
+        val client = api ?: return
+        scope.launch {
+            val tracking = runCatching { client.getWatchTracking(videoId) }
+                .onFailure { DebugLog.e("Watch tracking failed", it) }.getOrNull() ?: return@launch
+            if (current?.videoId != videoId) return@launch
+            watch = Watch(videoId, tracking, newCpn())
+            if (isPlaying) markWatchStarted()
+        }
+    }
+
+    private fun markWatchStarted() {
+        val w = watch ?: return
+        if (w.started) return
+        w.started = true
+        DebugLog.d("Reporting ${w.videoId} to watch history")
+        sendPing(w, w.tracking.playbackUrl, mapOf("cmt" to seconds(position)))
+        watchTicker?.cancel()
+        watchTicker = scope.launch {
+            while (true) {
+                delay(60_000)
+                if (isPlaying) flushWatch()
+            }
+        }
+    }
+
+    /** Reports how far the current video has been watched. */
+    private fun flushWatch() {
+        val w = watch ?: return
+        if (!w.started) return
+        val pos = position
+        if (pos == w.lastSentMs) return
+        w.lastSentMs = pos
+        val s = seconds(pos)
+        sendPing(w, w.tracking.watchtimeUrl, mapOf(
+            "st" to "0", "et" to s, "cmt" to s, "state" to if (isPlaying) "playing" else "paused"
+        ))
+    }
+
+    private fun endWatch() {
+        flushWatch()
+        watch = null
+        watchTicker?.cancel()
+        watchTicker = null
+    }
+
+    private fun sendPing(w: Watch, base: String, extra: Map<String, String>) {
+        val client = api ?: return
+        val url = Uri.parse(base).buildUpon()
+            .appendQueryParameter("ver", "2")
+            .appendQueryParameter("cpn", w.cpn)
+            .apply { extra.forEach { (k, v) -> appendQueryParameter(k, v) } }
+            .build().toString()
+        scope.launch {
+            runCatching { client.ping(url) }
+                .onSuccess { if (it !in 200..299) DebugLog.d("History ping for ${w.videoId}: HTTP $it") }
+                .onFailure { DebugLog.e("History ping failed", it) }
+        }
+    }
+
+    private fun seconds(ms: Long) = String.format(java.util.Locale.US, "%.3f", ms / 1000.0)
+
+    // Client playback nonce: 16 random URL-safe characters, like the YouTube apps send
+    private fun newCpn(): String {
+        val abc = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        return (1..16).map { abc[kotlin.random.Random.nextInt(64)] }.joinToString("")
     }
 
     fun play(video: VideoItem, list: List<VideoItem>) {
@@ -203,6 +290,7 @@ object VideoPlayback {
     private fun load() {
         val video = current ?: return
         val p = player()
+        endWatch()
         p.stop()
         status = "Загрузка…"
         knownDurationMs = 0
@@ -217,6 +305,7 @@ object VideoPlayback {
                 return@launch
             }
             knownDurationMs = streams.durationMs
+            fetchWatchTracking(video.videoId)
             val videoSource = mediaSource(streams.videoUrl, streams.videoManifest)
             val source = streams.audioUrl
                 ?.let { MergingMediaSource(true, videoSource, mediaSource(it, streams.audioManifest)) }
@@ -251,6 +340,7 @@ object VideoPlayback {
 
     fun stop() {
         loadJob?.cancel()
+        endWatch()
         exo?.stop()
         exo?.clearMediaItems()
         queue = emptyList()

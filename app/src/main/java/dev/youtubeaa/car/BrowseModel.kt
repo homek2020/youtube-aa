@@ -35,8 +35,11 @@ class BrowseModel(private val api: InnertubeClient, private val scope: Coroutine
             refresh()
         } else {
             tab = newTab
-            onChanged?.invoke()
-            ensureLoaded()
+            // History changes while you watch, so it is fetched fresh every time it is opened
+            if (newTab == Tab.HISTORY && !current.loading) refresh() else {
+                onChanged?.invoke()
+                ensureLoaded()
+            }
         }
     }
 

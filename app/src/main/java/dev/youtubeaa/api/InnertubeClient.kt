@@ -50,6 +50,27 @@ class InnertubeClient(
     suspend fun getHistoryFeed(continuation: String? = null): FeedPage =
         browse("FEhistory", continuation)
 
+    /** Addresses YouTube uses to record a view (watch history and resume position). */
+    class WatchTracking(val playbackUrl: String, val watchtimeUrl: String)
+
+    suspend fun getWatchTracking(videoId: String): WatchTracking? {
+        val root = post("player", context().apply { addProperty("videoId", videoId) })
+        val t = root.obj("playbackTracking") ?: return null
+        val playback = t.obj("videostatsPlaybackUrl")?.str("baseUrl") ?: return null
+        val watchtime = t.obj("videostatsWatchtimeUrl")?.str("baseUrl") ?: return null
+        return WatchTracking(playback, watchtime)
+    }
+
+    /** Signed-in GET for the stats addresses above; returns the HTTP code. */
+    suspend fun ping(url: String): Int = withContext(Dispatchers.IO) {
+        val token = getToken()
+        val req = Request.Builder().url(url)
+            .header("User-Agent", "Mozilla/5.0 (SMART-TV; Linux) AppleWebKit/537.36")
+            .apply { if (token != null) header("Authorization", "Bearer $token") }
+            .build()
+        http.newCall(req).execute().use { it.code }
+    }
+
     private suspend fun browse(browseId: String, continuation: String?): FeedPage {
         val root = post("browse", if (continuation == null) browseBody(browseId) else continuationBody(continuation))
         val page = if (continuation == null) parseAnyBrowse(root) else parseContinuation(root)
