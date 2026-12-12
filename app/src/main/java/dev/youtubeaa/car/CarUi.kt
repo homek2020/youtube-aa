@@ -69,6 +69,7 @@ class CarUi(
     private val timeText = TextView(context)
     private val seekLine = SeekLine(context)
     private val seekBubble = TextView(context)
+    private val syncText = TextView(context)
 
     private var controlsShown = false
     private var lastTapAt = 0L
@@ -130,7 +131,10 @@ class CarUi(
     fun tap(x: Float, y: Float) {
         if (mode == Mode.PLAYER) {
             val now = SystemClock.uptimeMillis()
+            // The top and bottom bars hold buttons, so quick taps there never count as a seek
+            val inBars = y < height * 0.2f || y > height * 0.8f
             val zone = when {
+                inBars -> 0
                 x < width * 0.35f -> -1
                 x > width * 0.65f -> 1
                 else -> 0
@@ -255,6 +259,7 @@ class CarUi(
         titleText.text = video?.title.orEmpty()
         playButton.setImageResource(if (VideoPlayback.isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
         val status = VideoPlayback.status
+        syncText.text = syncLabel(VideoPlayback.avOffsetMs)
         statusText.text = status.orEmpty()
         statusText.visibility = if (status != null) VISIBLE else GONE
         playButton.visibility = if (VideoPlayback.isBuffering || status == "Загрузка…") INVISIBLE else VISIBLE
@@ -294,7 +299,7 @@ class CarUi(
         }
         bar.addView(logo())
         bar.addView(View(context), LinearLayout.LayoutParams(dp(28), 1))
-        for ((tab, label) in listOf(BrowseModel.Tab.HOME to "Главная", BrowseModel.Tab.SUBS to "Подписки")) {
+        for ((tab, label) in listOf(BrowseModel.Tab.HOME to "Главная", BrowseModel.Tab.HISTORY to "История")) {
             val chip = chip(label).apply { setOnClickListener { selectTab(tab) } }
             tabs[tab] = chip
             bar.addView(chip, chipParams())
@@ -369,6 +374,16 @@ class CarUi(
             ellipsize = TextUtils.TruncateAt.END
         }
         top.addView(titleText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
+        // Lip sync: shift the picture against the sound in small steps; remembered between drives
+        top.addView(syncButton("−") { VideoPlayback.shiftAvOffset(-VideoPlayback.AV_STEP_MS) })
+        syncText.apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            gravity = Gravity.CENTER
+            minWidth = dp(128)
+        }
+        top.addView(syncText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        top.addView(syncButton("+") { VideoPlayback.shiftAvOffset(VideoPlayback.AV_STEP_MS) })
         panel.addView(top, LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
 
         val center = LinearLayout(context).apply {
@@ -478,6 +493,25 @@ class CarUi(
         val fg = if (selected) Color.BLACK else Color.WHITE
         chip.setTextColor(fg)
         chip.compoundDrawablesRelative.filterNotNull().forEach { it.mutate().setTint(fg) }
+    }
+
+    private fun syncButton(label: String, onClick: () -> Unit) = TextView(context).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+        gravity = Gravity.CENTER
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0x66000000)
+        }
+        setOnClickListener { onClick(); scheduleHide() }
+        layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { leftMargin = dp(4); rightMargin = dp(4) }
+    }
+
+    private fun syncLabel(ms: Int) = when {
+        ms == 0 -> "Синхр. 0 мс"
+        ms > 0 -> "Видео +$ms мс"
+        else -> "Видео −${-ms} мс"
     }
 
     private fun iconButton(res: Int, sizeDp: Int, onClick: () -> Unit) = ImageView(context).apply {

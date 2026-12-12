@@ -10,7 +10,7 @@ import kotlinx.coroutines.launch
 /** Feed state for the car grid; lives as long as the car session, so returning from maps doesn't reload. */
 class BrowseModel(private val api: InnertubeClient, private val scope: CoroutineScope) {
 
-    enum class Tab { HOME, SUBS }
+    enum class Tab { HOME, HISTORY }
 
     class Feed {
         val items = mutableListOf<VideoItem>()
@@ -20,7 +20,7 @@ class BrowseModel(private val api: InnertubeClient, private val scope: Coroutine
         var error: String? = null
     }
 
-    private val feeds = mapOf(Tab.HOME to Feed(), Tab.SUBS to Feed())
+    private val feeds = mapOf(Tab.HOME to Feed(), Tab.HISTORY to Feed())
 
     var tab = Tab.HOME
         private set
@@ -69,7 +69,7 @@ class BrowseModel(private val api: InnertubeClient, private val scope: Coroutine
             try {
                 val page = when (which) {
                     Tab.HOME -> api.getHomeFeed(token)
-                    Tab.SUBS -> api.getSubscriptionsFeed(token)
+                    Tab.HISTORY -> api.getHistoryFeed(token)
                 }
                 val known = f.items.mapTo(HashSet()) { it.videoId }
                 f.items += page.items.filter { known.add(it.videoId) }

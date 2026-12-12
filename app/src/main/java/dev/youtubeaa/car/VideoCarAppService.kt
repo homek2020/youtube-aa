@@ -143,7 +143,7 @@ class MenuScreen(carContext: CarContext, private val api: InnertubeClient) : Scr
 
         val list = ItemList.Builder()
             .addItem(browse("Главная") { VideoListScreen(carContext, "Главная", { api.getHomeFeed(it) }) })
-            .addItem(browse("Подписки") { VideoListScreen(carContext, "Подписки", { api.getSubscriptionsFeed(it) }) })
+            .addItem(browse("История") { VideoListScreen(carContext, "История", { api.getHistoryFeed(it) }) })
             .addItem(browse("Поиск") { SearchScreen(carContext, api) })
             .build()
 

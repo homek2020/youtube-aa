@@ -2,6 +2,7 @@ package dev.youtubeaa.car
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -10,7 +11,13 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser
 import androidx.media3.exoplayer.source.MediaSource
@@ -67,10 +74,57 @@ object VideoPlayback {
     }
 
     fun init(context: Context) {
-        if (!::appContext.isInitialized) appContext = context.applicationContext
+        if (::appContext.isInitialized) return
+        appContext = context.applicationContext
+        avOffsetMs = prefs().getInt(KEY_AV_OFFSET, 0)
+        offsetUs = avOffsetMs * 1000L
     }
 
-    fun player(): ExoPlayer = exo ?: ExoPlayer.Builder(appContext)
+    // ---- audio/video sync ----
+    // The car buffers sound and picture differently, so lip sync can be off by a fraction of a
+    // second. The video follows the audio clock; shifting that clock for the video delays
+    // (positive) or advances (negative) the picture against the sound.
+
+    /** How much later than the sound the picture is shown, in ms. */
+    var avOffsetMs = 0
+        private set
+    @Volatile private var offsetUs = 0L
+    const val AV_STEP_MS = 50
+    private const val AV_MAX_MS = 1500
+    private const val KEY_AV_OFFSET = "av_offset_ms"
+
+    fun shiftAvOffset(deltaMs: Int) {
+        avOffsetMs = (avOffsetMs + deltaMs).coerceIn(-AV_MAX_MS, AV_MAX_MS)
+        offsetUs = avOffsetMs * 1000L
+        prefs().edit().putInt(KEY_AV_OFFSET, avOffsetMs).apply()
+        DebugLog.d("A/V offset $avOffsetMs ms")
+        notifyChanged()
+    }
+
+    private fun prefs() = appContext.getSharedPreferences("playback", Context.MODE_PRIVATE)
+
+    /** Audio renderer whose clock (which the video follows) runs offsetUs behind the real sound. */
+    private class SyncedRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+        override fun buildAudioRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            audioSink: AudioSink,
+            eventHandler: Handler,
+            eventListener: AudioRendererEventListener,
+            out: ArrayList<Renderer>
+        ) {
+            out.add(object : MediaCodecAudioRenderer(
+                context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
+                eventHandler, eventListener, audioSink
+            ) {
+                override fun getPositionUs(): Long = super.getPositionUs() - offsetUs
+            })
+        }
+    }
+
+    fun player(): ExoPlayer = exo ?: ExoPlayer.Builder(appContext, SyncedRenderersFactory(appContext))
         .setLoadControl(PlaybackSupport.loadControl())
         .setAudioAttributes(
             AudioAttributes.Builder()

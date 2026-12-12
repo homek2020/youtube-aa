@@ -47,6 +47,9 @@ class InnertubeClient(
     suspend fun getSubscriptionsFeed(continuation: String? = null): FeedPage =
         browse("FEsubscriptions", continuation)
 
+    suspend fun getHistoryFeed(continuation: String? = null): FeedPage =
+        browse("FEhistory", continuation)
+
     private suspend fun browse(browseId: String, continuation: String?): FeedPage {
         val root = post("browse", if (continuation == null) browseBody(browseId) else continuationBody(continuation))
         val page = if (continuation == null) parseAnyBrowse(root) else parseContinuation(root)
